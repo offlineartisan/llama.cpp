@@ -1909,10 +1909,23 @@ struct llama_sampler * llama_sampler_init_min_p(float p, size_t min_keep) {
 struct llama_sampler_typical {
     const float  p;
     const size_t min_keep;
+
+    std::vector<llama_token_data> buf;
+    std::vector<uint16_t>         bucket_idx;
+    std::vector<size_t>           bucket_cnt;
+    std::vector<double>           bucket_wsum;
 };
 
 static const char * llama_sampler_typical_name(const struct llama_sampler * /*smpl*/) {
     return "typical";
+}
+
+static uint16_t llama_typical_score_bucket(float d) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &d, sizeof(bits));
+    // Non-negative IEEE-754 floats (+0..+inf) map monotonically via top 11 bits (0..2040).
+    const uint32_t b = bits >> 20;
+    return b < 2048u ? (uint16_t) b : (uint16_t) 2047u;
 }
 
 static void llama_sampler_typical_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
@@ -1920,58 +1933,208 @@ static void llama_sampler_typical_apply(struct llama_sampler * smpl, llama_token
 
     // Reference implementation:
     // https://github.com/huggingface/transformers/compare/main...cimeister:typical-sampling:typical-pr
-    if (ctx->p >= 1.0f) {
+    if (ctx->p >= 1.0f || cur_p->size == 0) {
         return;
     }
 
-    // Compute the softmax of logits and calculate entropy
-    llama_sampler_softmax_impl(cur_p, true);
+    const size_t n = cur_p->size;
 
-    float entropy = 0.0f;
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        entropy += -cur_p->data[i].p * logf(cur_p->data[i].p);
+    // For softmax p_i = exp(dx_i) / Z with dx_i = logit_i - max_l, (-log(p_i)) - H = bar_delta - dx_i.
+    if (cur_p->sorted || n <= 256) {
+        if (!cur_p->sorted) {
+            llama_token_data_array_partial_sort_inplace(cur_p, n);
+        }
+
+        const float max_l = cur_p->data[0].logit;
+
+        double sum_w   = 0.0;
+        double sum_wdx = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const float dx   = cur_p->data[i].logit - max_l;
+            const float w    = expf(dx);
+            cur_p->data[i].p = w;
+            sum_w += (double) w;
+            if (w > 0.0f) {
+                sum_wdx += (double) w * (double) dx;
+            }
+        }
+
+        const float bar_delta = (float) (sum_wdx / sum_w);
+        if (!(sum_w > 0.0) || !std::isfinite(bar_delta)) {
+            cur_p->sorted = false;
+            return;
+        }
+
+        const float sum_w_f = (float) sum_w;
+
+        // Since logits are descending, |dx_i - bar_delta| is unimodal around the first index with dx_i <= bar_delta.
+        size_t lo = 0;
+        size_t hi = n;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (cur_p->data[mid].logit - max_l > bar_delta) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        auto & cur_p_new = ctx->buf;
+        cur_p_new.clear();
+
+        size_t l       = lo;
+        size_t r       = lo;
+        float  cum_sum = 0.0f;
+
+        while (l > 0 || r < n) {
+            size_t idx;
+            if (l == 0) {
+                idx = r++;
+            } else if (r == n) {
+                idx = --l;
+            } else {
+                const float dl = (cur_p->data[l - 1].logit - max_l) - bar_delta;
+                const float dr = bar_delta - (cur_p->data[r].logit - max_l);
+                idx            = (dl < dr) ? --l : r++;
+            }
+
+            llama_token_data tok = cur_p->data[idx];
+            tok.p /= sum_w_f;
+            cur_p_new.push_back(tok);
+            cum_sum += tok.p;
+
+            if (cum_sum > ctx->p && (ctx->min_keep == 0 || cur_p_new.size() >= ctx->min_keep)) {
+                break;
+            }
+        }
+
+        std::copy(cur_p_new.begin(), cur_p_new.end(), cur_p->data);
+        cur_p->size   = cur_p_new.size();
+        cur_p->sorted = false;
+        return;
     }
 
-    // Compute the absolute difference between negative log probability and entropy for each candidate
-    std::vector<float> shifted_scores;
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        float shifted_score = fabsf(-logf(cur_p->data[i].p) - entropy);
-        shifted_scores.push_back(shifted_score);
+    // Large unsorted input: bucket |dx_i - bar_delta| by order-preserving IEEE-754 bits and sort only up to the cutoff.
+    float max_l = cur_p->data[0].logit;
+    for (size_t i = 1; i < n; ++i) {
+        max_l = std::max(max_l, cur_p->data[i].logit);
     }
 
-    // Sort tokens based on the shifted_scores and their corresponding indices
-    std::vector<size_t> indices(cur_p->size);
-    std::iota(indices.begin(), indices.end(), 0);
+    double sum_w   = 0.0;
+    double sum_wdx = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float dx   = cur_p->data[i].logit - max_l;
+        const float w    = expf(dx);
+        cur_p->data[i].p = w;
+        sum_w += (double) w;
+        if (w > 0.0f) {
+            sum_wdx += (double) w * (double) dx;
+        }
+    }
 
-    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
-        return shifted_scores[a] < shifted_scores[b];
-    });
+    const float bar_delta = (float) (sum_wdx / sum_w);
+    if (!(sum_w > 0.0) || !std::isfinite(bar_delta)) {
+        cur_p->sorted = false;
+        return;
+    }
 
-    // Compute the cumulative probabilities
-    float cum_sum = 0.0f;
-    size_t last_idx = indices.size();
+    const float sum_w_f = (float) sum_w;
 
-    for (size_t i = 0; i < indices.size(); ++i) {
-        size_t idx = indices[i];
-        cum_sum += cur_p->data[idx].p;
+    constexpr size_t nbuckets = 2048;
+    ctx->bucket_cnt.assign(nbuckets, 0);
+    ctx->bucket_wsum.assign(nbuckets, 0.0);
+    ctx->bucket_idx.resize(n);
 
-        // Check if the running sum is greater than typical or if we have kept at least min_keep tokens
-        if (cum_sum > ctx->p && (ctx->min_keep == 0 || i >= ctx->min_keep - 1)) {
-            last_idx = i + 1;
+    size_t *   bcnt  = ctx->bucket_cnt.data();
+    double *   bwsum = ctx->bucket_wsum.data();
+    uint16_t * bidx  = ctx->bucket_idx.data();
+
+    for (size_t i = 0; i < n; ++i) {
+        const float    d = fabsf((cur_p->data[i].logit - max_l) - bar_delta);
+        const uint16_t b = llama_typical_score_bucket(d);
+        bidx[i]          = b;
+        bcnt[b]++;
+        bwsum[b] += (double) cur_p->data[i].p;
+    }
+
+    const double target_w = (double) ctx->p * sum_w;
+    double       cum_w    = 0.0;
+    size_t       cum_cnt  = 0;
+    size_t       b_stop   = nbuckets - 1;
+    for (size_t b = 0; b < nbuckets; ++b) {
+        cum_w += bwsum[b];
+        cum_cnt += bcnt[b];
+        // Include a small relative slack so float32 division rounding cannot undershoot the cutoff bucket.
+        if (cum_w > target_w * 1.0001 && (ctx->min_keep == 0 || cum_cnt >= ctx->min_keep)) {
+            b_stop = b;
             break;
         }
     }
 
-    // Resize the output vector to keep only the locally typical tokens
-    std::vector<llama_token_data> cur_p_new;
-    for (size_t i = 0; i < last_idx; ++i) {
-        size_t idx = indices[i];
-        cur_p_new.push_back(cur_p->data[idx]);
+    size_t total_cand = 0;
+    for (size_t b = 0; b <= b_stop; ++b) {
+        const size_t c = bcnt[b];
+        bcnt[b]        = total_cand;
+        total_cand += c;
     }
 
-    // Replace the data in cur_p with the cur_p_new data
-    std::copy(cur_p_new.begin(), cur_p_new.end(), cur_p->data);
-    cur_p->size = cur_p_new.size();
+    auto & cur_p_new = ctx->buf;
+    cur_p_new.resize(total_cand);
+    llama_token_data * dst = cur_p_new.data();
+
+    for (size_t i = 0; i < n; ++i) {
+        const uint16_t b = bidx[i];
+        if (b <= b_stop) {
+            dst[bcnt[b]++] = cur_p->data[i];
+        }
+    }
+
+    const auto score_comp = [max_l, bar_delta](const llama_token_data & a, const llama_token_data & b) {
+        return fabsf((a.logit - max_l) - bar_delta) < fabsf((b.logit - max_l) - bar_delta);
+    };
+
+    float  cum_sum = 0.0f;
+    size_t kept    = 0;
+    size_t off     = 0;
+    bool   reached = false;
+
+    for (size_t b = 0; b <= b_stop; ++b) {
+        const size_t end = bcnt[b];
+        if (end > off + 1) {
+            std::sort(dst + off, dst + end, score_comp);
+        }
+        for (size_t j = off; j < end; ++j) {
+            dst[j].p /= sum_w_f;
+            cum_sum += dst[j].p;
+            kept = j + 1;
+            if (cum_sum > ctx->p && (ctx->min_keep == 0 || kept >= ctx->min_keep)) {
+                reached = true;
+                break;
+            }
+        }
+        if (reached) {
+            break;
+        }
+        off = end;
+    }
+
+    if (!reached && b_stop + 1 < nbuckets) {
+        cur_p_new.assign(cur_p->data, cur_p->data + n);
+        std::sort(cur_p_new.data(), cur_p_new.data() + n, score_comp);
+        cum_sum = 0.0f;
+        kept    = n;
+        for (size_t j = 0; j < n; ++j) {
+            cur_p_new[j].p /= sum_w_f;
+            cum_sum += cur_p_new[j].p;
+            if (cum_sum > ctx->p && (ctx->min_keep == 0 || j + 1 >= ctx->min_keep)) {
+                kept = j + 1;
+                break;
+            }
+        }
+    }
+
+    std::copy(cur_p_new.data(), cur_p_new.data() + kept, cur_p->data);
+    cur_p->size   = kept;
     cur_p->sorted = false;
 }
 
@@ -2009,8 +2172,12 @@ struct llama_sampler * llama_sampler_init_typical(float p, size_t min_keep) {
     return llama_sampler_init(
         /* .iface = */ &llama_sampler_typical_i,
         /* .ctx   = */ new llama_sampler_typical {
-            /* .p        = */ p,
-            /* .min_keep = */ min_keep,
+            /* .p           = */ p,
+            /* .min_keep    = */ min_keep,
+            /* .buf         = */ {},
+            /* .bucket_idx  = */ {},
+            /* .bucket_cnt  = */ {},
+            /* .bucket_wsum = */ {},
         }
     );
 }

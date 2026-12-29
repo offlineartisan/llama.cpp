@@ -402,6 +402,219 @@ static void test_top_k_logits() {
     test_top_k_logits({ 1.0f, 2.0f, 3.0f }, 4, false);
 }
 
+static void test_typical_extended() {
+    auto run_typical = [](llama_sampler * smpl, const std::vector<float> & logits, bool presort) {
+        std::vector<llama_token_data> cur(logits.size());
+        for (size_t i = 0; i < logits.size(); ++i) {
+            cur[i] = { (llama_token) i, logits[i], 0.0f };
+        }
+        if (presort) {
+            std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
+                return a.logit > b.logit;
+            });
+        }
+        llama_token_data_array arr = { cur.data(), cur.size(), -1, presort };
+        llama_sampler_apply(smpl, &arr);
+        GGML_ASSERT(!arr.sorted);
+        cur.resize(arr.size);
+        return cur;
+    };
+
+    auto verify_against_ref = [](const std::vector<float> & logits, const std::vector<llama_token_data> & got, float p_thresh, size_t min_keep) {
+        double max_l = -INFINITY;
+        for (float z : logits) {
+            if (z > max_l) {
+                max_l = z;
+            }
+        }
+        double sum_w = 0.0;
+        double sum_wdx = 0.0;
+        std::vector<double> probs(logits.size());
+        for (size_t i = 0; i < logits.size(); ++i) {
+            const double dx = (double) logits[i] - max_l;
+            const double w = exp(dx);
+            probs[i] = w;
+            sum_w += w;
+            if (w > 0.0) {
+                sum_wdx += w * dx;
+            }
+        }
+        const double bar_delta = sum_wdx / sum_w;
+        std::vector<double> scores(logits.size());
+        for (size_t i = 0; i < logits.size(); ++i) {
+            probs[i] /= sum_w;
+            scores[i] = fabs(((double) logits[i] - max_l) - bar_delta);
+        }
+
+        // Verify probabilities, ascending shifted-score order, and cumulative cutoff
+        double prev_score = -1.0;
+        double cum_p = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const size_t id = (size_t) got[i].id;
+            GGML_ASSERT(id < logits.size());
+            GGML_ASSERT(std::isfinite(got[i].p));
+            GGML_ASSERT(fabs((double) got[i].p - probs[id]) < 1e-5);
+            GGML_ASSERT(scores[id] + 1e-5 >= prev_score);
+            prev_score = scores[id];
+            cum_p += (double) got[i].p;
+        }
+        GGML_ASSERT(got.size() >= std::min(min_keep, logits.size()));
+        if (got.size() < logits.size()) {
+            GGML_ASSERT(cum_p > (double) p_thresh - 1e-5);
+        }
+    };
+
+    // Edge cases: empty, singleton, min_keep > size, p == 0, large +/- shifted logits
+    {
+        llama_sampler * smpl = llama_sampler_init_typical(0.5f, 1);
+        llama_token_data_array empty = { nullptr, 0, -1, false };
+        llama_sampler_apply(smpl, &empty);
+        GGML_ASSERT(empty.size == 0);
+
+        auto one = run_typical(smpl, { 3.25f }, false);
+        GGML_ASSERT(one.size() == 1 && fabs(one[0].p - 1.0f) < 1e-6f);
+        llama_sampler_free(smpl);
+    }
+
+    {
+        llama_sampler * smpl = llama_sampler_init_typical(0.0f, 3);
+        auto kept = run_typical(smpl, { 1.0f, 2.0f, 3.0f, 4.0f }, false);
+        GGML_ASSERT(kept.size() == 3);
+        verify_against_ref({ 1.0f, 2.0f, 3.0f, 4.0f }, kept, 0.0f, 3);
+        llama_sampler_free(smpl);
+    }
+
+    {
+        llama_sampler * smpl = llama_sampler_init_typical(0.1f, 10);
+        auto kept = run_typical(smpl, { 4.0f, 2.0f, 1.0f }, true);
+        GGML_ASSERT(kept.size() == 3);
+        llama_sampler_free(smpl);
+    }
+
+    for (float shift : { 1000.0f, -1000.0f }) {
+        const std::vector<float> logits = { shift, shift - 0.5f, shift - 1.0f, shift - 2.0f };
+        llama_sampler * smpl = llama_sampler_init_typical(0.7f, 1);
+        auto s_out = run_typical(smpl, logits, true);
+        auto u_out = run_typical(smpl, logits, false);
+        GGML_ASSERT(same_token_data(s_out, u_out));
+        verify_against_ref(logits, u_out, 0.7f, 1);
+        llama_sampler_free(smpl);
+    }
+
+    // Zero-probability masked (-INFINITY) and underflowed logits (sorted and large unsorted)
+    {
+        llama_sampler * smpl = llama_sampler_init_typical(0.5f, 0);
+        const std::vector<float> masked = { logf(0.4f), logf(0.2f), logf(0.2f), logf(0.2f), -INFINITY };
+        auto out_m = run_typical(smpl, masked, false);
+        GGML_ASSERT(out_m.size() == 3);
+        for (const auto & t : out_m) {
+            GGML_ASSERT(fabsf(t.p - 0.2f) < 1e-5f);
+        }
+
+        const std::vector<float> uflow = { logf(0.4f), logf(0.2f), logf(0.2f), logf(0.2f), -120.0f };
+        auto out_u = run_typical(smpl, uflow, true);
+        GGML_ASSERT(out_u.size() == 3);
+        for (const auto & t : out_u) {
+            GGML_ASSERT(fabsf(t.p - 0.2f) < 1e-5f);
+        }
+        llama_sampler_free(smpl);
+    }
+
+    // Large unsorted vs sorted parity (exercises bucketed path, max_l at tail, scratch reuse, and clone)
+    {
+        std::mt19937 rng(777);
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        llama_sampler * smpl = llama_sampler_init_typical(0.85f, 1);
+
+        for (size_t n : { (size_t) 512, (size_t) 4096, (size_t) 300 }) {
+            std::vector<float> logits(n);
+            for (size_t i = 0; i < n; ++i) {
+                logits[i] = nd(rng);
+            }
+            // Place highest logits near the end and include -INFINITY and underflow entries
+            logits[n - 1] = 13.5f;
+            logits[n - 2] = 12.8f;
+            logits[n - 3] = 12.1f;
+            logits[0]     = -INFINITY;
+            logits[1]     = -150.0f;
+
+            auto out_sorted   = run_typical(smpl, logits, true);
+            auto out_unsorted = run_typical(smpl, logits, false);
+
+            GGML_ASSERT(out_sorted.size() == out_unsorted.size());
+            for (size_t i = 0; i < out_sorted.size(); ++i) {
+                GGML_ASSERT(out_sorted[i].id == out_unsorted[i].id);
+                GGML_ASSERT(fabsf(out_sorted[i].p - out_unsorted[i].p) < 1e-6f);
+            }
+            verify_against_ref(logits, out_unsorted, 0.85f, 1);
+        }
+
+        // Cloned sampler starts clean and matches original
+        llama_sampler * cloned = llama_sampler_clone(smpl);
+        std::vector<float> logits(600);
+        for (size_t i = 0; i < logits.size(); ++i) {
+            logits[i] = -0.02f * (float) i;
+        }
+        std::reverse(logits.begin(), logits.end());
+        auto out_a = run_typical(smpl, logits, false);
+        auto out_b = run_typical(cloned, logits, false);
+        GGML_ASSERT(same_token_data(out_a, out_b));
+        verify_against_ref(logits, out_b, 0.85f, 1);
+
+        llama_sampler_free(cloned);
+        llama_sampler_free(smpl);
+    }
+
+    // Extreme distribution where bucketed path exercises both left/right outward tails and high p
+    {
+        std::vector<float> logits(512);
+        for (size_t i = 0; i < 512; ++i) {
+            logits[i] = -0.01f * (float) ((i * 73) % 512);
+        }
+        llama_sampler * smpl = llama_sampler_init_typical(0.9999f, 1);
+        auto s_out = run_typical(smpl, logits, true);
+        auto u_out = run_typical(smpl, logits, false);
+        GGML_ASSERT(s_out.size() == u_out.size());
+        verify_against_ref(logits, u_out, 0.9999f, 1);
+        llama_sampler_free(smpl);
+    }
+
+    // All-equal logits (tie storm, e.g. quantized LM head) must keep strict weak ordering and exact cutoff
+    {
+        std::vector<float> equal_logits(512, 1.5f);
+        llama_sampler * smpl = llama_sampler_init_typical(0.5f, 1);
+        auto s_out = run_typical(smpl, equal_logits, true);
+        auto u_out = run_typical(smpl, equal_logits, false);
+        GGML_ASSERT(s_out.size() == 257 && u_out.size() == 257);
+        verify_against_ref(equal_logits, u_out, 0.5f, 1);
+        llama_sampler_free(smpl);
+    }
+
+    // Non-finite input guard: all -INFINITY or NaN must leave candidates unchanged and avoid NaN std::sort UB
+    {
+        llama_sampler * smpl = llama_sampler_init_typical(0.5f, 1);
+        std::vector<float> all_ninf(300, -INFINITY);
+        auto out1 = run_typical(smpl, all_ninf, false);
+        GGML_ASSERT(out1.size() == 300);
+        for (size_t i = 0; i < out1.size(); ++i) {
+            GGML_ASSERT(out1[i].id == (llama_token) i);
+            GGML_ASSERT(std::isnan(out1[i].p) || out1[i].p == 0.0f);
+        }
+
+        std::vector<float> with_nan(300, 0.0f);
+        with_nan[123] = std::numeric_limits<float>::quiet_NaN();
+        auto out2 = run_typical(smpl, with_nan, false);
+        GGML_ASSERT(out2.size() == 300);
+        for (size_t i = 0; i < out2.size(); ++i) {
+            GGML_ASSERT(out2[i].id == (llama_token) i);
+            if (i != 123) {
+                GGML_ASSERT(out2[i].p == 1.0f);
+            }
+        }
+        llama_sampler_free(smpl);
+    }
+}
+
 static void bench(llama_sampler * cnstr, const char * cnstr_name, const std::vector<llama_token_data> & data, int n_iter) {
     std::vector<llama_token_data> cur(data.size());
     std::copy(data.begin(), data.end(), cur.begin());
@@ -481,6 +694,7 @@ int main(void) {
 
     test_typical({0.97f, 0.01f, 0.01f, 0.01f}, {0.97f},            0.5f);
     test_typical({0.4f, 0.2f, 0.2f, 0.2f},     {0.2f, 0.2f, 0.2f}, 0.5f);
+    test_typical_extended();
 
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0}, {0, 0.25f, 0.25f, 0.25f, 0.25f},   50.0f, 0.0f, 0.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2}, {0, 0, 0, 0.5f, 0.5f},       50.0f, 0.0f, 0.0f);
